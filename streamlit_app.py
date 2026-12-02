@@ -738,7 +738,7 @@ html, body, [class*="css"] { font-family: Poppins, "Segoe UI", Arial, sans-serif
 .m-reading-intro p { max-width:76ch; margin:0; color:var(--m-muted); font-size:.91rem; line-height:1.62; }
 
 /* Wide visual stage, narrow readable text: the panel fills the page while line length remains comfortable. */
-.m-theory-wrap { width:100%; max-width:none; margin:.45rem 0 0; }
+.m-theory-wrap { width:100%; max-width:none; margin:.45rem 0 0; scroll-margin-top:4.5rem; }
 .m-theory-card {
     width:100%; box-sizing:border-box; border:1px solid var(--m-line); border-radius:24px;
     padding:clamp(1.7rem,3.2vw,3rem) clamp(1.4rem,3.8vw,3.5rem);
@@ -1289,7 +1289,7 @@ html, body, [class*="css"] { font-family: Poppins, "Segoe UI", Arial, sans-serif
 @media(max-width:950px) { .m-how-learn-grid { grid-template-columns:repeat(2,minmax(0,1fr)); } }
 @media(max-width:580px) { .m-how-learn-grid { grid-template-columns:1fr; } }
 /* v29: Learning-card controls are an actual slideshow navigation bar. */
-.st-key-theory_navigation { margin:.65rem 0 .9rem; }
+.st-key-theory_navigation { margin:.9rem 0 1.15rem; }
 .st-key-theory_navigation [data-testid="stButton"] button { min-height:3.15rem; font-size:.96rem; border-width:1.5px !important; }
 .m-slide-progress { display:flex; justify-content:center; align-items:center; gap:.38rem; min-height:2.8rem; }
 .m-slide-progress .dot { width:9px; height:9px; border-radius:50%; background:#d8dcd7; }
@@ -6021,6 +6021,11 @@ def render_theory_story(module_id: str, topic):
     slides = cards + ([{"summary_slide": True}] if embed_summary else [])
 
     state_key = f"theory-step-{module_id}-{topic['id']}"
+    # A stable anchor lets card navigation scroll to this card, not the page top.
+    card_anchor_id = "mosaic-theory-card-" + hashlib.sha1(
+        f"{module_id}:{topic['id']}".encode("utf-8")
+    ).hexdigest()[:14]
+    scroll_request_key = f"{state_key}:scroll-to-card"
     st.session_state.setdefault(state_key, 1)
     step = int(st.session_state[state_key])
     step = max(1, min(len(slides), step))
@@ -6033,30 +6038,13 @@ def render_theory_story(module_id: str, topic):
     )
 
     def _set_story_step(target: int):
-        st.session_state[state_key] = max(1, min(len(slides), target))
+        next_step = max(1, min(len(slides), target))
+        if st.session_state[state_key] != next_step:
+            st.session_state[state_key] = next_step
+            # Only slideshow navigation requests this scroll. Other widget
+            # interactions (quiz, reflection, filters) preserve scroll position.
+            st.session_state[scroll_request_key] = True
 
-    # The cards are a single, clickable slideshow: the arrows change the
-    # visible card inside this fragment without rerendering or scrolling the page.
-    with st.container(key="theory_navigation"):
-        prev_col, progress_col, next_col = st.columns(
-            [2, 5.2, 2], gap="medium", vertical_alignment="center"
-        )
-        with prev_col:
-            st.button("← Previous", key=f"theory-prev-{module_id}-{topic['id']}",
-                      disabled=step <= 1, width="stretch", on_click=_set_story_step,
-                      args=(step - 1,), help="Previous learning card")
-        with progress_col:
-            dots = "".join(
-                f'<span class="dot {"active" if i == step else "done" if i < step else ""}"></span>'
-                for i in range(1, len(slides) + 1)
-            )
-            st.markdown(f'<div class="m-slide-progress" aria-label="Learning slide progression">{dots}</div>',
-                        unsafe_allow_html=True)
-        with next_col:
-            st.button("Next →", key=f"theory-next-{module_id}-{topic['id']}",
-                      disabled=step >= len(slides), type="secondary", width="stretch",
-                      on_click=_set_story_step, args=(step + 1,),
-                      help="Next learning card")
 
     item = slides[step - 1]
     bullets = ""
@@ -6096,7 +6084,7 @@ def render_theory_story(module_id: str, topic):
             heading = "Key idea"
             feature_html = f"<div class='m-key-idea-panel'><div class='m-rich-text'>{takeaway_html}</div></div>{practice_feature}"
         card_html = (
-            "<div class='m-theory-wrap'>"
+            f"<div id='{card_anchor_id}' class='m-theory-wrap'>"
             "<div class='m-theory-card synthesis'><div class='m-synthesis-inner'>"
             "<div class='m-theory-label'>Summary</div>"
             f"<h3>{heading}</h3>"
@@ -6132,7 +6120,7 @@ def render_theory_story(module_id: str, topic):
         if idea_image_html:
             card_class += " has-idea-image"
         card_html = (
-            "<div class='m-theory-wrap'>"
+            f"<div id='{card_anchor_id}' class='m-theory-wrap'>"
             f"<div class='{card_class}'><div class='m-theory-inner'>"
             f"{label_html}"
             f"<h3>{escape(display_title)}</h3>"
@@ -6142,6 +6130,47 @@ def render_theory_story(module_id: str, topic):
             f"</div>{idea_image_html}</div></div>"
         )
     st.markdown(card_html, unsafe_allow_html=True)
+
+    # This one-shot script runs only after a genuine Previous/Next card change.
+    # It runs inside Streamlit's page document (not an iframe) and targets the
+    # card's own anchor after the fragment has rendered the replacement card.
+    if st.session_state.pop(scroll_request_key, False):
+        scroll_script = """<script>
+        (() => {
+          const anchorId = __ANCHOR_ID__;
+          window.requestAnimationFrame(() => {
+            window.requestAnimationFrame(() => {
+              const card = window.document.getElementById(anchorId);
+              if (card) card.scrollIntoView({block: 'start', behavior: 'auto'});
+            });
+          });
+        })();
+        </script>""".replace("__ANCHOR_ID__", json.dumps(card_anchor_id))
+        st.html(scroll_script, unsafe_allow_javascript=True)
+
+    # Slideshow navigation follows the visible card. Keep these controls
+    # inside the fragment so slide changes do not rebuild the rest of the lesson.
+    with st.container(key="theory_navigation"):
+        prev_col, progress_col, next_col = st.columns(
+            [2, 5.2, 2], gap="medium", vertical_alignment="center"
+        )
+        with prev_col:
+            st.button("← Previous", key=f"theory-prev-{module_id}-{topic['id']}",
+                      disabled=step <= 1, width="stretch", on_click=_set_story_step,
+                      args=(step - 1,), help="Previous learning card")
+        with progress_col:
+            dots = "".join(
+                f'<span class="dot {"active" if i == step else "done" if i < step else ""}"></span>'
+                for i in range(1, len(slides) + 1)
+            )
+            st.markdown(f'<div class="m-slide-progress" aria-label="Learning slide progression">{dots}</div>',
+                        unsafe_allow_html=True)
+        with next_col:
+            st.button("Next →", key=f"theory-next-{module_id}-{topic['id']}",
+                      disabled=step >= len(slides), type="secondary", width="stretch",
+                      on_click=_set_story_step, args=(step + 1,),
+                      help="Next learning card")
+
 
     return embed_summary
 

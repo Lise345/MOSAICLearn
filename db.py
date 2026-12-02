@@ -2666,8 +2666,20 @@ def get_mycelium_state(user_id: str) -> dict:
             (user_id,),
         ).fetchone()
         if not membership:
+            # Privacy-safe preview: return only the number of members whose
+            # learner accounts still exist. Never expose their profiles or links.
+            # The same COUNT is used by the Community banner and the HTML canvas.
+            count_row = conn.execute(
+                """
+                SELECT COUNT(*) AS member_count
+                FROM mycelium_memberships m
+                JOIN users u ON u.user_id = m.user_id
+                """
+            ).fetchone()
+            member_count = int(count_row["member_count"]) if count_row else 0
             return {
                 "is_member": False,
+                "member_count": member_count,
                 "members": [],
                 "connections": [],
                 "incoming": [],
