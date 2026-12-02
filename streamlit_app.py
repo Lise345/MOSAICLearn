@@ -2363,6 +2363,7 @@ def _mosaic_payload_from_remote(remote: dict, *, existing: dict | None = None) -
     payload.update({
         "title": str(remote.get("title") or payload.get("title") or "MOSAIC resource").strip(),
         "origin": "MOSAIC content",
+        "origin_reviewed": True,
         "resource_type": str(payload.get("resource_type") or remote.get("resource_type") or "Resource").strip(),
         "authors": str(remote.get("authors") or "").strip(),
         "year": str(remote.get("year") or "").strip(),
@@ -2620,8 +2621,23 @@ def _normalise_library_resource_payload(resource_id: str, payload: dict | None) 
     data["id"] = resource_id
     data["title"] = str(data.get("title") or resource_id).strip()
     data["description"] = str(data.get("description") or "").strip()
-    origin = str(data.get("origin") or "MOSAIC content").strip()
-    data["origin"] = origin if origin in {"MOSAIC content", "External content"} else "MOSAIC content"
+    origin = str(data.get("origin") or "Origin not specified").strip()
+    valid_origins = {"MOSAIC content", "External content", "Origin not specified"}
+    data["origin"] = origin if origin in valid_origins else "Origin not specified"
+    # Earlier SHD imports labelled every resource as MOSAIC-produced, whether
+    # or not the source table said so. Correct this at display time too, so no
+    # destructive reimport/migration of published content is required.
+    if data.get("source_system") == "superhuman_docs" and not data.get("origin_reviewed"):
+        raw = data.get("part_of_mosaic")
+        if raw is None:
+            raw = _record_value(data.get("source_columns") or {}, "Part of MOSAIC", "Part of Mosaic", "Part of MOSAIC project")
+        if isinstance(raw, bool):
+            data["origin"] = "MOSAIC content" if raw else "External content"
+        else:
+            response = str(raw or "").strip().casefold()
+            data["origin"] = ({"yes": "MOSAIC content", "y": "MOSAIC content", "true": "MOSAIC content", "1": "MOSAIC content",
+                               "no": "External content", "n": "External content", "false": "External content", "0": "External content"}
+                              .get(response, "Origin not specified"))
     data["resource_type"] = str(data.get("resource_type") or "Report").strip()
     data["authors"] = str(data.get("authors") or "").strip()
     data["year"] = str(data.get("year") or "").strip()
@@ -2634,6 +2650,7 @@ def _normalise_library_resource_payload(resource_id: str, payload: dict | None) 
     data["import_source"] = str(data.get("import_source") or "").strip()
     data["import_source_id"] = str(data.get("import_source_id") or "").strip()
     data["import_fingerprint"] = str(data.get("import_fingerprint") or "").strip()
+    data["origin_reviewed"] = bool(data.get("origin_reviewed"))
     tags = data.get("tags") or []
     if isinstance(tags, str):
         tags = [item.strip() for item in re.split(r"[,\n]", tags) if item.strip()]
@@ -2937,13 +2954,27 @@ def _tools_for_learning_step(module_id: str, lesson_id: str) -> list[tuple[str, 
 
 
 def _tool_module_label(tool: dict) -> str:
+    """Usage context, not an assertion that MOSAIC created the tool."""
     labels = [MODULES[mid]["short_title"]
               for mid in _tool_related_module_ids(str(tool.get("id") or ""), tool)]
     if not labels:
-        return "MOSAIC Learn"
+        return ""
     if len(labels) <= 2:
-        return "MOSAIC Learn · " + " · ".join(labels)
-    return f"MOSAIC Learn · {labels[0]} + {len(labels) - 1} more"
+        return "Used in: " + " · ".join(labels)
+    return f"Used in: {labels[0]} + {len(labels) - 1} more"
+
+
+def _tool_provenance_label(tool: dict) -> str:
+    membership = _tool_mosaic_membership(tool)
+    if membership is True:
+        return "MOSAIC tool"
+    if membership is False:
+        return "External tool"
+    return "Tool origin not specified"
+
+
+def _tool_card_kicker(tool: dict) -> str:
+    return " · ".join(filter(None, (_tool_provenance_label(tool), _tool_module_label(tool))))
 
 
 def _tool_download_payload(tool_id: str, tool: dict) -> tuple[bytes, str, str, int]:
@@ -3720,7 +3751,6 @@ def module_card_html(module_id: str, user_id: str | None = None) -> str:
         f'</div>'
         f'<div class="m-module-body">'
         f'{status_html}'
-        f'<div class="m-kicker" style="margin-top:{kicker_margin}">{escape(module["track"])}</div>'
         f'<h3>{escape(module["short_title"])}</h3>'
         f'<p>{escape(_module_card_excerpt(module["description"]))}</p>'
         f'{progress}<div class="m-module-meta"><span>{escape(topic_meta)}</span><span>•</span><span>{module["estimated_minutes"]} min</span></div>'
@@ -4011,7 +4041,7 @@ def render_learning_overview(user: dict) -> None:
         with st.container(border=True):
             a, b = st.columns([3.4, 1], vertical_alignment="center")
             with a:
-                st.markdown(f"<div class='m-kicker'>{escape(module['track'])} · {module['estimated_minutes']} min</div>", unsafe_allow_html=True)
+                st.markdown(f"<div class='m-kicker'>Learning module · {module['estimated_minutes']} min</div>", unsafe_allow_html=True)
                 st.subheader(module["title"])
                 st.progress(ratio, text=f"{round(ratio * 100)}% complete · {done}/{total} learning steps")
                 if next_topic:
@@ -4151,7 +4181,7 @@ def _render_starting_point_guide_catalogue() -> None:
         if recommendation_id in MODULES:
             recommended = MODULES[recommendation_id]
             st.markdown(
-                f"<div class='m-start-recommendation'><div class='m-kicker'>Your suggested starting point</div><h3>{escape(recommended['short_title'])}</h3><p>{escape(recommended['description'])}</p><div class='m-module-meta'><span>{escape(recommended['track'])}</span><span>•</span><span>{recommended['estimated_minutes']} min</span></div></div>",
+                f"<div class='m-start-recommendation'><div class='m-kicker'>Your suggested starting point</div><h3>{escape(recommended['short_title'])}</h3><p>{escape(recommended['description'])}</p><div class='m-module-meta'><span>Learning module</span><span>•</span><span>{recommended['estimated_minutes']} min</span></div></div>",
                 unsafe_allow_html=True,
             )
             open_col, reset_col = st.columns([1, 1])
@@ -4801,7 +4831,8 @@ def _render_source_record(columns: dict, *, kind: str) -> None:
 def _render_resource_detail(resource_id: str, item: dict) -> None:
     st.button("← All resources", key=f"resource-detail-back-{resource_id}", on_click=navigate, args=("resources", None, None, None, None), kwargs={"_rerun": False})
 
-    origin_class = "mosaic" if item.get("origin") == "MOSAIC content" else "external"
+    origin_class = ("mosaic" if item.get("origin") == "MOSAIC content" else
+                            "external" if item.get("origin") == "External content" else "unknown")
     meta = [str(item.get("resource_type") or "Resource")]
     if item.get("year"):
         meta.append(str(item["year"]))
@@ -4875,7 +4906,7 @@ def page_resources(user: dict | None):
         <div class='m-library-hero'>
             <div class='m-kicker'>Evidence & further reading</div>
             <h1>Resources</h1>
-            <p>Search the reports, papers, PDFs and external sources used across MOSAIC Learn. Every item is clearly marked as MOSAIC content or external content.</p>
+            <p>Search the reports, papers, PDFs and external sources used across MOSAIC Learn. Project origin is shown when known; resources without confirmed origin are marked accordingly.</p>
         </div>
         """,
         unsafe_allow_html=True,
@@ -4899,7 +4930,7 @@ def page_resources(user: dict | None):
     search_col, origin_col, type_col, module_col = st.columns([2.2, 1, 1, 1.2])
     with search_col:
         query = st.text_input("Search resources", placeholder="Search title, author, keyword or description…", key="resource-library-search").strip()
-    origins = ["All origins"] + sorted({item.get("origin", "MOSAIC content") for item in resources.values()})
+    origins = ["All origins"] + sorted({item.get("origin", "Origin not specified") for item in resources.values()})
     with origin_col:
         origin_filter = st.selectbox("Origin", origins, key="resource-library-origin")
     types = ["All types"] + sorted({item.get("resource_type", "Resource") for item in resources.values()})
@@ -4937,7 +4968,8 @@ def page_resources(user: dict | None):
     cols = st.columns(2, gap="large")
     for idx, (resource_id, item) in enumerate(shown):
         with cols[idx % 2]:
-            origin_class = "mosaic" if item.get("origin") == "MOSAIC content" else "external"
+            origin_class = ("mosaic" if item.get("origin") == "MOSAIC content" else
+                            "external" if item.get("origin") == "External content" else "unknown")
             module_names = [MODULES[mid]["short_title"] for mid in _resource_related_module_ids(resource_id, item)]
             tags = item.get("tags") or []
             meta_bits = [item.get("resource_type", "Resource")]
@@ -5163,7 +5195,7 @@ def _render_tool_detail(tool_id: str, tool: dict) -> None:
             f"""
             <div class='m-tool-detail {format_class}'>
                 <div class='m-tool-format-line'><span class='m-tool-format-icon' aria-hidden='true'>{escape(format_icon)}</span><span>{escape(format_label)}</span></div>
-                <div class='m-kicker'>{escape(_tool_module_label(tool))}</div>
+                <div class='m-kicker'>{escape(_tool_card_kicker(tool))}</div>
                 <h1>{escape(tool.get('title') or tool_id)}</h1>
                 <div class='m-tool-detail-meta'>{f"<span>{escape(tool.get('duration'))}</span>" if tool.get('duration') else ""}{"<span>Under construction</span>" if _is_under_construction(tool) else ""}</div>
             </div>
@@ -5437,7 +5469,7 @@ def page_tools(user):
                     {media_html}
                     <div class='m-tool-card-body'>
                         <div class='m-tool-format-line'><span class='m-tool-format-icon' aria-hidden='true'>{escape(format_icon)}</span><span>{escape(format_label)}</span></div>
-                        <div class='m-kicker'>{escape(_tool_module_label(tool))}</div>
+                        <div class='m-kicker'>{escape(_tool_card_kicker(tool))}</div>
                         <h3>{escape(tool.get('title') or tool_id)}</h3>
                         <p>{escape(tool.get('description') or '')}</p>
                         <div class='m-tool-filter-tags'>{duration_tag}{keyword_html}</div>
@@ -5818,7 +5850,7 @@ def page_module(user):
         f"""
         <div class="m-module-hero m-module-illustrated {hero_class}">
             <div class="m-module-hero-copy">
-                <div class="m-kicker">{escape(module['track'])} · {escape(module['eyebrow'])}</div>
+                <div class="m-kicker">{escape(module['eyebrow'])}</div>
                 <h1>{escape(module['title'])}</h1>
                 <p>{escape(module['description'])}</p>
                 <div class="m-hero-meta"><span class="m-chip">{module['estimated_minutes']} min learning path</span><span class="m-chip">{total} tracked steps</span><span class="m-chip">Self-paced</span></div>
@@ -8876,7 +8908,10 @@ def _render_content_studio_library_resources(user: dict, snapshot: dict[str, dic
             title = st.text_input("Title", value=item.get("title", ""), key=f"studio-library-title-{resource_id}")
             a, b, c = st.columns([1, 1, 1])
             with a:
-                origin = st.selectbox("Origin", ["MOSAIC content", "External content"], index=["MOSAIC content", "External content"].index(item.get("origin", "MOSAIC content")), key=f"studio-library-origin-{resource_id}")
+                origin_choices = ["Origin not specified", "MOSAIC content", "External content"]
+                origin = st.selectbox("Origin", origin_choices,
+                                     index=origin_choices.index(item.get("origin", "Origin not specified")),
+                                     key=f"studio-library-origin-{resource_id}")
             with b:
                 resource_type = st.text_input("Type", value=item.get("resource_type", "Report"), key=f"studio-library-type-{resource_id}")
             with c:
@@ -8910,6 +8945,8 @@ def _render_content_studio_library_resources(user: dict, snapshot: dict[str, dic
                 "id": resource_id,
                 "title": title.strip(),
                 "origin": origin,
+                "origin_reviewed": True,
+                "part_of_mosaic": True if origin == "MOSAIC content" else False if origin == "External content" else "",
                 "resource_type": resource_type.strip() or "Resource",
                 "authors": authors.strip(),
                 "year": year.strip(),
@@ -8972,7 +9009,7 @@ def _render_content_studio_library_resources(user: dict, snapshot: dict[str, dic
             new_title = st.text_input("Title", key="studio-new-library-title")
             a, b = st.columns(2)
             with a:
-                new_origin = st.selectbox("Origin", ["MOSAIC content", "External content"], key="studio-new-library-origin")
+                new_origin = st.selectbox("Origin", ["Origin not specified", "MOSAIC content", "External content"], key="studio-new-library-origin")
             with b:
                 new_type = st.text_input("Type", value="Report", key="studio-new-library-type")
             add_resource = st.form_submit_button("Create resource draft", type="primary")
@@ -10459,7 +10496,13 @@ def _render_superhuman_import(user: dict) -> None:
         last = (existing or {}).get("draft") or (existing or {}).get("published") or {}
         old_digest = last.get("source_digest")
         new_digest = entry["payload"].get("source_digest")
-        status = "NEW" if not existing else ("UNCHANGED" if old_digest and new_digest == old_digest else "CHANGED")
+        # A parser upgrade changes the rendered HTML even when the SHD page
+        # itself has not changed. Offer those lessons for republishing once.
+        format_update = (entry["kind"] == "lesson" and existing and
+                         int(last.get("import_format_version") or 0) <
+                         int(entry["payload"].get("import_format_version") or 0))
+        status = ("NEW" if not existing else "FORMAT UPDATE" if format_update else
+                  "UNCHANGED" if old_digest and new_digest == old_digest else "CHANGED")
         parent_title = next((e["payload"]["title"] for e in preview.get("entries") or []
                              if e["kind"] == "module" and e["id"] == entry["module_id"]), "")
         label = (f"Module {entry['sort_order'] // 10:02d} · {entry['payload']['title']} · {status}"

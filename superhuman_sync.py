@@ -11,7 +11,7 @@ import json
 import re
 from urllib.parse import urlparse, unquote
 
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, NavigableString, Tag
 from sh_api_client import export_page_html, list_pages, list_table_rows, list_tables, _request
 from sh_parser import parse_units
 
@@ -33,6 +33,7 @@ RESOURCE_COLUMNS = {
     "language": ("language",),
     "keywords": ("keywords", "tags"),
     "related_modules": ("related modules", "related module(s)", "related module"),
+    "part_of_mosaic": ("part of mosaic", "part of mosaic project"),
 }
 TOOL_COLUMNS = {
     "title": ("title", "tool name", "name"),
@@ -287,6 +288,79 @@ def first_module_figure_url(exported_html: str) -> str:
     return ""
 
 
+# Coda's exported HTML expresses bold/italic as styled spans.  Flattening
+# paragraph text loses those styles before Streamlit ever sees them.
+_INLINE_WEIGHT_RE = re.compile(r"font-weight\s*:\s*(?:bold|bolder|[6-9]00)\b", re.I)
+_INLINE_ITALIC_RE = re.compile(r"font-style\s*:\s*(?:italic|oblique)\b", re.I)
+_INLINE_UNDERLINE_RE = re.compile(r"text-decoration(?:-line)?\s*:\s*[^;]*\bunderline\b", re.I)
+_INLINE_STRIKE_RE = re.compile(r"text-decoration(?:-line)?\s*:\s*[^;]*line-through\b", re.I)
+_INLINE_BULLET_RE = re.compile(r"^\s*(?:[•·▪◦‣]\s*|[-*]\s+|\d{1,2}[.)]\s+)")
+
+
+def _safe_inline_html(fragment: str, *, strip_list_marker: bool = False) -> str:
+    """Retain inline semantics, not raw SHD tags/styles or executable HTML.
+
+    The output uses only tags allowed by Streamlit's sanitize_rich_text(),
+    and URL schemes are restricted before entering the learner page.
+    """
+    source = BeautifulSoup(str(fragment or ""), "html.parser")
+    marker_pending = strip_list_marker
+
+    def render(node) -> str:
+        nonlocal marker_pending
+        if isinstance(node, NavigableString):
+            value = str(node).replace("\xa0", " ")
+            if marker_pending:
+                # SHD sometimes stores the bullet in a separate span; defer
+                # marker removal until the first non-whitespace text node.
+                if not value.strip():
+                    return ""
+                value = _INLINE_BULLET_RE.sub("", value)
+                marker_pending = False
+            return _escape(value)
+        if not isinstance(node, Tag):
+            return ""
+        name = (node.name or "").lower()
+        if name in {"script", "style", "img", "video", "iframe", "svg", "object", "embed"}:
+            return ""
+        if name == "br":
+            return "<br>"
+        children = "".join(render(c) for c in node.children)
+        if not children:
+            return ""
+        wrappers = []
+        if name in {"strong", "b"}:
+            wrappers.append("strong")
+        if name in {"em", "i"}:
+            wrappers.append("em")
+        if name == "u":
+            wrappers.append("u")
+        if name in {"s", "strike", "del"}:
+            wrappers.append("s")
+        style = str(node.get("style") or "")
+        if _INLINE_WEIGHT_RE.search(style) and "strong" not in wrappers:
+            wrappers.append("strong")
+        if _INLINE_ITALIC_RE.search(style) and "em" not in wrappers:
+            wrappers.append("em")
+        if _INLINE_UNDERLINE_RE.search(style) and "u" not in wrappers:
+            wrappers.append("u")
+        if _INLINE_STRIKE_RE.search(style) and "s" not in wrappers:
+            wrappers.append("s")
+        if name == "a":
+            href = str(node.get("href") or "").strip()
+            parsed = urlparse(href)
+            if parsed.scheme in {"http", "https", "mailto"} and (parsed.hostname or parsed.scheme == "mailto"):
+                children = f'<a href="{_escape(href)}">{children}</a>'
+        for wrapper in reversed(wrappers):
+            children = f"<{wrapper}>{children}</{wrapper}>"
+        return children
+
+    # SHD source blocks are a single <div>/<p>/<li> wrapping inline spans.
+    root = source.find(["div", "p", "li", "h4", "h5", "h6", "blockquote"])
+    return ("".join(render(child) for child in root.children)
+            if root else "".join(render(child) for child in source.contents)).strip()
+
+
 def _rich_html(unit: dict) -> str:
     """Safely render ordered Coda unit parts to app-allowed HTML plus safe notes/table.
 
@@ -306,7 +380,9 @@ def _rich_html(unit: dict) -> str:
                 start_attr = f' start="{int(start_at)}"' if tag == "ol" and start_at.isdigit() else ""
                 pieces.append(f"<{tag}{start_attr}>")
                 open_list = group
-            pieces.append("<li>" + _escape(part.get("text") or "") + "</li>")
+            content = (_safe_inline_html(part["html"], strip_list_marker=bool(part.get("strip_marker")))
+                       if part.get("html") else _escape(_INLINE_BULLET_RE.sub("", str(part.get("text") or ""))))
+            pieces.append("<li>" + content + "</li>")
             continue
         if open_list:
             pieces.append(f"</{open_list[0]}>")
@@ -315,13 +391,13 @@ def _rich_html(unit: dict) -> str:
             value = str(part.get("text") or "").strip()
             if not value:
                 continue
-            if value.startswith(("·", "•", "- ")):
-                pieces.append("<p>" + _escape(value.lstrip(" ·•-")) + "</p>")
-            else:
-                pieces.append("<p>" + _escape(value) + "</p>")
+            content = (_safe_inline_html(part["html"]) if part.get("html")
+                       else _escape(value))
+            pieces.append("<p>" + content + "</p>")
         elif typ == "inline_note":
             title = _escape(part.get("title", ""))
-            content = _escape(part.get("text", ""))
+            content = (_safe_inline_html(part["html"]) if part.get("html")
+                       else _escape(part.get("text", "")))
             pieces.append(f'<blockquote><strong>⚑ {title}</strong><p>{content}</p></blockquote>')
         elif typ == "table":
             rows = part.get("rows") or []
@@ -424,6 +500,9 @@ def lesson_payload(doc_id: str, page: dict, level: str, parsed: dict) -> dict:
         "source_doc_id": doc_id, "source_page_id": str(page["id"]),
         "source_page_url": str(page.get("browserLink") or ""),
         "source_digest": "", "source_system": "superhuman_docs",
+        # Bump when rendering/parsing semantics change. This lets the import
+        # screen propose a one-time reparse even if the SHD page is unchanged.
+        "import_format_version": 2,
         "learning_objectives": _list_items(outcome.get("text", "")) if outcome else [],
     }
     return payload
@@ -646,7 +725,10 @@ def table_record_payload(doc_id: str, table_id: str, row: dict, kind: str) -> di
         "source_row_url": str(row.get("browserLink") or ""),
         "source_columns": {str(k): _cell(v) for k, v in (row.get("values") or {}).items()}})
     if kind == "resource":
-        mapping["origin"] = "MOSAIC content"
+        member_value = str(mapping.get("part_of_mosaic") or "").strip().casefold()
+        mapping["origin"] = ("MOSAIC content" if member_value in {"yes", "true", "1", "y"}
+                             else "External content" if member_value in {"no", "false", "0", "n"}
+                             else "Origin not specified")
         mapping["tags"] = [x.strip() for x in mapping.pop("keywords", "").replace(";", ",").split(",") if x.strip()]
         mapping["source_page_url"] = mapping.get("source_page_url") or str(row.get("browserLink") or "")
         # Retain explicit SHD related-module labels even for resource-only

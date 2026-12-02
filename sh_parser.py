@@ -12,7 +12,8 @@ from __future__ import annotations
 import re
 from collections import Counter
 from typing import Any, Iterable
-from bs4 import BeautifulSoup, Tag
+from bs4 import BeautifulSoup, Tag, NavigableString
+from html import escape as _html_escape
 from urllib.parse import urlparse
 
 RESERVED = {
@@ -322,6 +323,113 @@ def _is_standalone_label(block: dict) -> bool:
     return _flattened_callout_label(block) is not None
 
 
+# SHD/Coda exports bullets in two forms: real <li> nodes and paragraphs
+# starting with a Unicode bullet. Keep the latter as semantic list items too.
+# Middle-of-paragraph bullet separators are used in some pasted Coda lists.
+_CODA_BULLET = re.compile(r"^\s*(?:[•·▪◦‣]\s*|[-*]\s+)")
+_CODA_INLINE_BULLET = re.compile(r"(?<=\s)[•▪◦‣]\s+(?=\S)")
+_CODA_NUMBERED = re.compile(r"^\s*(\d{1,2})[.)]\s+")
+
+
+def _split_styled_bullet_paragraph(fragment: str) -> list[dict]:
+    """Split multiple • bullets in one HTML paragraph without losing spans.
+
+    We retain the inline HTML (including bold spans and links) for each
+    resulting item, instead of flattening the entire paragraph to text.
+    Raw HTML is not trusted by the UI: superhuman_sync._safe_inline_html
+    re-renders only safe inline elements and HTTPS/HTTP/mailto URLs.
+    """
+    doc = BeautifulSoup(str(fragment or ""), "html.parser")
+    root = doc.find(["div", "p", "li", "blockquote"]) or doc
+    leaves = []
+    current = 0
+    for node in root.descendants:
+        if not isinstance(node, NavigableString):
+            continue
+        content = str(node).replace("\xa0", " ")
+        if not content:
+            continue
+        parents = []
+        parent = node.parent
+        while isinstance(parent, Tag) and parent is not root:
+            parents.append(parent)
+            parent = parent.parent
+        leaves.append((current, current + len(content), content, list(reversed(parents))))
+        current += len(content)
+    joined = "".join(text for _, _, text, _ in leaves)
+    markers = list(re.finditer(r"(?<!\S)[•▪◦‣]\s+(?=\S)", joined))
+    if not markers:
+        return []
+
+    def extract(a: int, b: int) -> tuple[str, str]:
+        parts = []
+        for start, stop, text, parents in leaves:
+            lo, hi = max(a, start), min(b, stop)
+            if lo >= hi:
+                continue
+            segment = _html_escape(text[lo - start:hi - start], quote=False)
+            for tag in reversed(parents):
+                attrs = "".join(
+                    ' ' + str(name) + '="' + _html_escape(
+                        " ".join(str(v) for v in value) if isinstance(value, list) else str(value),
+                        quote=True) + '"'
+                    for name, value in tag.attrs.items()
+                )
+                segment = f"<{tag.name}{attrs}>{segment}</{tag.name}>"
+            parts.append(segment)
+        content = "".join(parts)
+        plain = BeautifulSoup(content, "html.parser").get_text(" ", strip=True)
+        return content, plain
+
+    result = []
+    if markers[0].start() > 0:
+        markup, text = extract(0, markers[0].start())
+        if text:
+            result.append({"type": "text", "html": f"<div>{markup}</div>", "text": text})
+    for i, marker in enumerate(markers):
+        end = markers[i + 1].start() if i + 1 < len(markers) else len(joined)
+        markup, text = extract(marker.end(), end)
+        if text:
+            result.append({"type": "list_item", "html": f"<div>{markup}</div>",
+                           "text": text, "list_kind": "ul"})
+    return result
+
+
+def _exported_list_parts(block: dict) -> list[dict]:
+    """Produce content parts for native and flattened Coda lists.
+
+    This is deliberately limited to visible list markers, rather than trying
+    to infer a list from every short line. Each original HTML fragment is
+    retained so the importer can safely preserve bold/italic/link styling.
+    """
+    value = str(block.get("text") or "")
+    source_html = str(block.get("html") or "")
+    if block.get("list_kind") in {"ul", "ol"}:
+        return [{"type": "list_item", "text": value, "html": source_html,
+                 "list_kind": block["list_kind"],
+                 "list_group": block.get("list_group", ""),
+                 "list_start": block.get("list_start", "")}]
+    if _CODA_BULLET.match(value):
+        # A paragraph can contain multiple bullet-separated items. Keep the
+        # inline spans for each item; they may contain independently bold text.
+        if _CODA_INLINE_BULLET.search(value):
+            rich_items = _split_styled_bullet_paragraph(source_html)
+            if rich_items:
+                return rich_items
+        return [{"type": "list_item", "text": value, "html": source_html,
+                 "list_kind": "ul", "strip_marker": True}]
+    numbered = _CODA_NUMBERED.match(value)
+    if numbered:
+        return [{"type": "list_item", "text": value, "html": source_html,
+                 "list_kind": "ol", "strip_marker": True,
+                 "list_start": numbered.group(1)}]
+    if _CODA_INLINE_BULLET.search(value):
+        rich_items = _split_styled_bullet_paragraph(source_html)
+        if rich_items:
+            return rich_items
+    return [{"type": "text", "text": value, "html": source_html}]
+
+
 def _blocks(html_document: str) -> list[dict[str, Any]]:
     soup = BeautifulSoup(html_document, "html.parser")
     root = soup.body or soup
@@ -538,6 +646,8 @@ def parse_units(html_document: str, flag_titles: Iterable[str] | None = None) ->
         # authoring prefix or duplicating the note text as ordinary prose.
         note_at = {note["position_in_unit"]: note for note in inline_notes}
         content_parts = []
+        auto_list_group = 0
+        active_auto_list = None
         suppressed_indexes = set()
         for index, block in enumerate(segment):
             if index in suppressed_indexes:
@@ -546,20 +656,26 @@ def parse_units(html_document: str, flag_titles: Iterable[str] | None = None) ->
                 note = note_at[index]
                 content_parts.append({"type": "inline_note", "title": note["title"],
                                       "text": note["text"], "icon": note["icon"],
-                                      "kind": note["kind"]})
+                                      "kind": note["kind"],
+                                      "html": (segment[index + 1].get("html", "")
+                                               if index + 1 < len(segment) else "")})
+                active_auto_list = None
                 suppressed_indexes.add(index + 1)
             elif block["kind"] == "text":
                 if typ == "table" and index == 0 and _bold_title(block) == title:
                     # The title is rendered as the card heading, not a second
                     # paragraph within the comparison table card.
                     continue
-                if block.get("list_kind") in {"ul", "ol"}:
-                    content_parts.append({"type": "list_item", "text": block["text"],
-                                          "list_kind": block["list_kind"],
-                                          "list_group": block.get("list_group", ""),
-                                          "list_start": block.get("list_start", "")})
-                else:
-                    content_parts.append({"type": "text", "text": block["text"]})
+                for rich_part in _exported_list_parts(block):
+                    if rich_part["type"] == "list_item" and not rich_part.get("list_group"):
+                        kind = rich_part.get("list_kind") or "ul"
+                        if active_auto_list != kind:
+                            auto_list_group += 1
+                            active_auto_list = kind
+                        rich_part["list_group"] = f"coda-list-{auto_list_group}"
+                    elif rich_part["type"] != "list_item":
+                        active_auto_list = None
+                    content_parts.append(rich_part)
             elif block["kind"] in {"image", "video", "table"}:
                 content_parts.append({"type": block["kind"],
                                       **({"rows": block["rows"]} if block["kind"] == "table"
